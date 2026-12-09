@@ -156,6 +156,39 @@ export interface RecipientWithAppointment {
   code: string | null;             // Presale code if found
   link: string | null;             // Presale link if found
   custom: Record<string, string | null> | null;  // Custom extracted fields from instructions
+  /** Every forwarding@ message id this recipient was found in. */
+  sourceMessageIds?: string[];
+}
+
+/** Page size of the single listMessages call findRelatedRecipients makes. */
+const STRICT_SEARCH_PAGE = 200;
+
+/**
+ * Strict team scope for a scan: a message counts only when it carries the
+ * team's Gmail label AND its From mailbox is exactly one of the seed senders.
+ * A generic subject ("Playoff tickets") otherwise pulls in other teams' mail.
+ */
+export interface ScanScope {
+  labelIds: string[];
+  senders: string[];
+}
+
+/** Bare lowercased mailbox of a From header: the address in <...>, else the whole value. Null when not one address. */
+export function normalizeMailbox(fromHeader: string | null | undefined): string | null {
+  const raw = String(fromHeader ?? '').trim();
+  if (!raw) return null;
+  const angle = raw.match(/<([^<>\s]+@[^<>\s]+)>\s*$/);
+  const addr = (angle ? angle[1] : raw).trim().toLowerCase();
+  return /^[^\s@<>",]+@[^\s@<>",]+\.[^\s@<>",]+$/.test(addr) ? addr : null;
+}
+
+/** True when the message is inside the strict scope (team label and exact seed sender). */
+export function messageInScope(msg: { labelIds?: string[]; payload?: { headers?: Array<{ name: string; value: string }> } }, scope: ScanScope): boolean {
+  const labels = msg.labelIds ?? [];
+  if (!scope.labelIds.some(id => labels.includes(id))) return false;
+  const from = (msg.payload?.headers ?? []).find(h => h.name?.toLowerCase() === 'from')?.value;
+  const mailbox = normalizeMailbox(from);
+  return mailbox !== null && scope.senders.includes(mailbox);
 }
 
 // ============================================================================
@@ -231,8 +264,12 @@ export function extractLinkFromBody(text: string, html?: string): string | null 
  */
 export async function findRelatedRecipients(
   subject: string,
-  extractCodesAndLinksOrOptions: boolean | { extractCodesAndLinks?: boolean; skipAppointmentExtraction?: boolean; instructions?: string; includeMessageIds?: string[]; onlyMessageIds?: string[] } = false
+  extractCodesAndLinksOrOptions: boolean | { extractCodesAndLinks?: boolean; skipAppointmentExtraction?: boolean; instructions?: string; includeMessageIds?: string[]; onlyMessageIds?: string[]; scope?: ScanScope } = false
 ): Promise<RecipientWithAppointment[]> {
+  // Strict team scope (optional). When set, a truncated search or any failed
+  // message read throws (fail closed) and out-of-scope messages are dropped
+  // before any extraction.
+  const scope = typeof extractCodesAndLinksOrOptions === 'boolean' ? undefined : extractCodesAndLinksOrOptions.scope;
   // Support both old boolean signature and new options object
   const options = typeof extractCodesAndLinksOrOptions === 'boolean'
     ? { extractCodesAndLinks: extractCodesAndLinksOrOptions, skipAppointmentExtraction: false, instructions: undefined as string | undefined, includeMessageIds: [] as string[] }
@@ -267,6 +304,11 @@ export async function findRelatedRecipients(
     // core-api's listMessages returns the array directly, not wrapped in { messages: [...] }
     const messages = (Array.isArray(searchResponse) ? searchResponse : []) as GmailMessageFull[];
     console.log(`Found ${messages.length} related emails`);
+    // listMessages returns one page only (no page token is exposed). A full
+    // page means more matches may exist, so a strict scan cannot call itself complete.
+    if (scope && !onlyMessageIds && messages.length >= STRICT_SEARCH_PAGE) {
+      throw new Error(`strict scan: subject search hit the ${STRICT_SEARCH_PAGE}-message page limit, results may be truncated, scan stopped before any write`);
+    }
 
     // The subject search is DISCOVERY of related mail, not the source of truth.
     // It only looks back 14 days and takes a single page, so emails the user
@@ -317,6 +359,9 @@ export async function findRelatedRecipients(
         console.error(`[Gmail] Failed to fetch message ${validMessages[idx].id}:`, result.error.message);
       }
     });
+    if (scope && failCount > 0) {
+      throw new Error(`strict scan: ${failCount} message(s) could not be read, scan stopped before any write`);
+    }
 
     // Process successful fetches - extract recipients and prepare for appointment extraction
     interface MessageWithBody {
@@ -324,13 +369,19 @@ export async function findRelatedRecipients(
       fromEmail: string;
       bodyText: string;
       bodyHtml: string | null;
+      messageId: string;
     }
     const messagesToProcess: MessageWithBody[] = [];
 
-    for (const result of fetchResults) {
+    for (const [fetchIdx, result] of fetchResults.entries()) {
       if (!result.success) continue;
 
       const msgData = result.value as GmailMessageFull;
+      if (!msgData.id) msgData.id = validMessages[fetchIdx].id;
+      if (scope && !messageInScope(msgData, scope)) {
+        console.log(`[Gmail] Strict scope: dropped out-of-scope message ${msgData.id}`);
+        continue;
+      }
       const headers = msgData.payload?.headers ?? [];
       const fromHeader = headers.find((h: GmailHeader) => h.name?.toLowerCase() === 'from');
       const fromEmail = fromHeader?.value || '';
@@ -450,7 +501,7 @@ export async function findRelatedRecipients(
         continue;
       }
 
-      messagesToProcess.push({ toEmails: recipientEmails, fromEmail, bodyText, bodyHtml });
+      messagesToProcess.push({ toEmails: recipientEmails, fromEmail, bodyText, bodyHtml, messageId: msgData.id ?? '' });
     }
 
     // Extract appointments with Claude unless skipped (3 concurrent to avoid API limits)
@@ -496,9 +547,15 @@ export async function findRelatedRecipients(
           if (normalizedEmail === config.google.forwardingEmail?.toLowerCase()) continue;
           if (shouldExcludeRecipient(normalizedEmail)) continue;
 
+          // Every contributing message id is kept, whichever entry wins below.
+          const prior = recipientMap.get(normalizedEmail);
+          const sourceMessageIds = Array.from(new Set([...(prior?.sourceMessageIds ?? []), msg.messageId].filter(Boolean)));
+          if (prior) prior.sourceMessageIds = sourceMessageIds;
+
           // Only add if we don't have this recipient yet, or if this one has appointment info
           if (!recipientMap.has(normalizedEmail) || appointmentInfo.appointmentDate) {
             recipientMap.set(normalizedEmail, {
+              sourceMessageIds,
               email: normalizedEmail,
               appointmentDate: appointmentInfo.appointmentDate,
               appointmentTime: appointmentInfo.appointmentTime,
