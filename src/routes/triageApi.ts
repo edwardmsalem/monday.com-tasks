@@ -15,7 +15,7 @@ import { isLunaScanKey, lunaScanAllowed, lunaRelocationAllowed } from '../middle
 import { config } from '../config/environment.js';
 import { analyzeEmailSafe, type AnalysisResult } from '../services/claude.js';
 import { google as coreApiGoogle, claude as coreApiClaude, getCachedConfig } from '../services/coreApi.js';
-import { normalizeSubject, findRelatedRecipients, enrichRecipientsWithAppointments } from '../services/gmail.js';
+import { normalizeSubject, findRelatedRecipients, enrichRecipientsWithAppointments, normalizeMailbox, type ScanScope } from '../services/gmail.js';
 import { createScanSheet, createCustomSheet, detectContentType, batchLookupAccountsForScan, backfillNoAppointmentSection, backfillPlanTypeAndPacks, getSportFromTeam } from '../services/sheets.js';
 import * as calendar from '../services/calendar.js';
 import { detectEventType } from '../services/calendar.js';
@@ -476,7 +476,7 @@ router.delete('/tasks/scan/watches/:id', (req: Request, res: Response): void => 
 router.post('/tasks/scan', async (req: Request, res: Response): Promise<void> => {
   if (!verifyApiKey(req, res)) return;
 
-  const { messageId, messageIds: rawMessageIds, teamName: clientTeamName, instructions, skipSheet, skipAccountLookup, skipCalendar, eventName: clientEventName, sheetId: clientSheetId, extractCodes: clientExtractCodes, extractLinks: clientExtractLinks, onlyRecipients, watch, watchDays, extract: rawChecklist } = req.body as {
+  const { messageId, messageIds: rawMessageIds, teamName: clientTeamName, instructions, skipSheet: clientSkipSheet, skipAccountLookup: clientSkipAccountLookup, skipCalendar: clientSkipCalendar, eventName: clientEventName, sheetId: clientSheetId, extractCodes: clientExtractCodes, extractLinks: clientExtractLinks, onlyRecipients, watch: clientWatch, watchDays, extract: rawChecklist, strictScope, completionOnly, dryRun } = req.body as {
     messageId?: string;
     messageIds?: string[];
     teamName?: string;
@@ -500,7 +500,25 @@ router.post('/tasks/scan', async (req: Request, res: Response): Promise<void> =>
     watchDays?: number;
     /** Newer app builds: what to pull, item by item (see scanChecklist.ts). */
     extract?: unknown;
+    /** Seeds must all carry the named team's label; expansion keeps only
+     *  messages with that label AND an exact seed sender mailbox. */
+    strictScope?: boolean;
+    /** Completion tracking: no appointment extraction/enrichment, no calendar. */
+    completionOnly?: boolean;
+    /** Preview: no sheet, calendar, watch or account lookup. */
+    dryRun?: boolean;
   };
+  const isCompletion = completionOnly === true;
+  const isDryRun = dryRun === true;
+  const isStrict = strictScope === true;
+  const skipSheet = clientSkipSheet || isDryRun;
+  const skipAccountLookup = clientSkipAccountLookup || isDryRun;
+  const skipCalendar = clientSkipCalendar || isCompletion || isDryRun;
+  const watch = isDryRun ? false : clientWatch;
+  if (isStrict && !(typeof clientTeamName === 'string' && clientTeamName.trim())) {
+    res.status(400).json({ success: false, error: 'strictScope needs teamName' });
+    return;
+  }
 
   // Support both single messageId and array messageIds
   const allMessageIds: string[] = rawMessageIds?.length
@@ -522,10 +540,12 @@ router.post('/tasks/scan', async (req: Request, res: Response): Promise<void> =>
     const subjects: string[] = [];
     let allLabels: any[] | null = null;
 
+    const seedMeta: Array<{ id: string; labelIds: string[]; from: string | null }> = [];
     for (const msgId of allMessageIds) {
       const msg = await coreApiGoogle.gmail.getMessage(msgId, 'metadata');
       const subject = getHeader(msg.payload?.headers ?? [], 'subject') ?? '';
       subjects.push(subject);
+      seedMeta.push({ id: msgId, labelIds: Array.isArray(msg?.labelIds) ? msg.labelIds : [], from: getHeader(msg?.payload?.headers ?? [], 'from') ?? null });
 
       // Resolve sport prefix from labels (always check, even when client provides teamName —
       // we need the sport to route NCAA teams correctly since TEAM_SPORT_MAP lacks them).
@@ -555,6 +575,41 @@ router.post('/tasks/scan', async (req: Request, res: Response): Promise<void> =>
           console.warn('[Triage Scan] Label lookup failed:', labelError);
         }
       }
+    }
+
+    // Strict scope: every seed must carry the named team's label and a
+    // readable sender, else stop here, before any read of other mail or write.
+    let scanScope: ScanScope | undefined;
+    if (isStrict) {
+      const team = clientTeamName!.trim().toLowerCase();
+      let labels: any[];
+      try {
+        labels = allLabels ?? await coreApiGoogle.gmail.listLabels();
+      } catch {
+        res.status(502).json({ success: false, error: 'strict scan: Gmail labels could not be read, nothing written' });
+        return;
+      }
+      const teamLabelIds = (Array.isArray(labels) ? labels : [])
+        .filter((l: any) => {
+          const name = String(l?.name ?? '');
+          const slash = name.indexOf('/');
+          return slash > 0 && sportPrefixes.includes(name.substring(0, slash)) && name.substring(slash + 1).trim().toLowerCase() === team;
+        })
+        .map((l: any) => String(l.id));
+      const problems: string[] = [];
+      const senders = new Set<string>();
+      if (teamLabelIds.length === 0) problems.push(`no Gmail label for team "${clientTeamName}"`);
+      for (const s of seedMeta) {
+        if (!s.labelIds.some(id => teamLabelIds.includes(id))) problems.push(`${s.id}: not labelled ${clientTeamName}`);
+        const mailbox = normalizeMailbox(s.from);
+        if (!mailbox) problems.push(`${s.id}: sender not readable`);
+        else senders.add(mailbox);
+      }
+      if (problems.length > 0) {
+        res.status(422).json({ success: false, error: `strict scan refused, nothing written: ${problems.join('; ')}`, problems });
+        return;
+      }
+      scanScope = { labelIds: teamLabelIds, senders: Array.from(senders).sort() };
     }
 
     // Use first subject as primary for sheet title, event name, etc.
@@ -602,13 +657,26 @@ router.post('/tasks/scan', async (req: Request, res: Response): Promise<void> =>
         // Guarantee every message the user actually selected is scanned, even
         // if it falls outside the subject search's 14-day window.
         includeMessageIds: allMessageIds,
+        // Completion tracking never reads appointment times out of the mail.
+        skipAppointmentExtraction: isCompletion,
+        scope: scanScope,
       });
-      const enriched = await enrichRecipientsWithAppointments(subject, scanned, scanInstructions);
+      // Strict scans enrich only from the in-scope messages already found,
+      // never from a fresh subject search (which would reopen the collision).
+      const inScopeIds = Array.from(new Set(scanned.flatMap(r => r.sourceMessageIds ?? [])));
+      const enriched = isCompletion
+        ? scanned
+        : await enrichRecipientsWithAppointments(subject, scanned, scanInstructions, scanScope ? inScopeIds : undefined);
       if (checklist) applyChecklist(enriched, checklist);
 
       for (const r of enriched) {
         const email = r.email.toLowerCase();
         const existing = recipientMap.get(email);
+        if (existing) {
+          const ids = Array.from(new Set([...(existing.sourceMessageIds ?? []), ...(r.sourceMessageIds ?? [])]));
+          existing.sourceMessageIds = ids;
+          r.sourceMessageIds = ids;
+        }
         if (!existing) {
           // New email — add it
           recipientMap.set(email, r);
@@ -625,12 +693,20 @@ router.post('/tasks/scan', async (req: Request, res: Response): Promise<void> =>
     const enrichedRecipients = Array.from(recipientMap.values());
     console.log(`[Triage Scan] ${enrichedRecipients.length} unique recipients after cross-subject dedup`);
 
+    // Echoed so a caller can tell this server honoured the new fields.
+    const modeInfo = {
+      mode: isCompletion ? 'completion' : 'appointments',
+      preview: isDryRun,
+      scopeMode: scanScope ? 'strict' : 'subject',
+      scope: scanScope ? { teamName: clientTeamName, senders: scanScope.senders, seedMessageIds: allMessageIds } : null,
+    };
+
     if (enrichedRecipients.length === 0) {
-      res.json({ success: true, recipientCount: 0, sheetUrl: null, calendarEventCount: 0, recipients: [] });
+      res.json({ success: true, recipientCount: 0, sheetUrl: null, calendarEventCount: 0, recipients: [], ...modeInfo });
       return;
     }
 
-    const recipientsWithTimes = enrichedRecipients.filter(r => r.rawDateTime);
+    const recipientsWithTimes = isCompletion ? [] : enrichedRecipients.filter(r => r.rawDateTime);
 
     // 5. Look up account info (skip if no sheet needed, or the caller opted out)
     let accountInfo: Map<string, import('../services/sheets.js').ScanAccountInfo> | undefined;
@@ -744,6 +820,7 @@ router.post('/tasks/scan', async (req: Request, res: Response): Promise<void> =>
       code: wantsCodes ? r.code : null,
       link: wantsLinks ? (r.link ?? null) : null,
       custom: r.custom,
+      sourceMessageIds: r.sourceMessageIds ?? [],
     }));
 
     // Build proposed event name from primary subject
@@ -760,6 +837,7 @@ router.post('/tasks/scan', async (req: Request, res: Response): Promise<void> =>
       calendarEventCount,
       recipients: recipientSummary,
       proposedEventName,
+      ...modeInfo,
     });
   } catch (error) {
     console.error('[Triage API] Scan failed:', error);
